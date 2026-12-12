@@ -1,0 +1,156 @@
+package com.example.friendhost;
+
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.HttpUtil;
+import net.minecraft.world.level.GameType;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentSkipListSet;
+
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+
+public class FriendHost implements ClientModInitializer {
+    static final Set<String> FRIENDS = new ConcurrentSkipListSet<>();
+    static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("friendhost.txt");
+    static volatile boolean hosting = false;
+    static boolean openScreen = false;
+
+    @Override
+    public void onInitializeClient() {
+        load();
+
+        ClientCommandRegistrationCallback.EVENT.register((d, access) -> {
+            d.register(literal("host").executes(c -> { toggleHost(); return 1; }));
+            d.register(literal("friend")
+                .executes(c -> { openScreen = true; return 1; })
+                .then(literal("add").then(argument("name", StringArgumentType.word())
+                    .executes(c -> { add(StringArgumentType.getString(c, "name")); return 1; })))
+                .then(literal("remove").then(argument("name", StringArgumentType.word())
+                    .executes(c -> { remove(StringArgumentType.getString(c, "name")); return 1; })))
+                .then(literal("list")
+                    .executes(c -> { say("Friends: " + String.join(", ", FRIENDS)); return 1; })));
+        });
+
+        // Open the screen a tick later, after chat has closed
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            if (openScreen) {
+                openScreen = false;
+                mc.setScreen(new FriendScreen());
+            }
+        });
+
+        // Only the owner and friends may stay, and only while hosting is on
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            String name = handler.getPlayer().getGameProfile().name();
+            if (name.equalsIgnoreCase(Minecraft.getInstance().getUser().getName())) return;
+            boolean allowed = hosting && server.usesAuthentication()
+                    && FRIENDS.contains(name.toLowerCase(Locale.ROOT));
+            if (!allowed) {
+                handler.disconnect(Component.literal("This world is only open to the host's friends."));
+            }
+        });
+
+        net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT
+            .register((handler, mc) -> hosting = false);
+    }
+
+    static void toggleHost() {
+        Minecraft mc = Minecraft.getInstance();
+        var server = mc.getSingleplayerServer();
+        if (server == null) { say("Open one of your own worlds first."); return; }
+        if (hosting) { hosting = false; say("Hosting OFF. Nobody new can join."); return; }
+        if (!server.isPublished()) {
+            int port = HttpUtil.getAvailablePort();
+            if (!server.publishServer(GameType.SURVIVAL, false, port)) {
+                say("Could not open the world.");
+                return;
+            }
+            say("World open on port " + port);
+        }
+        hosting = true;
+        say("Hosting ON. Only your friends can join.");
+    }
+
+    static void add(String name) {
+        if (!name.matches("[A-Za-z0-9_]{3,16}")) { say("That is not a valid username."); return; }
+        FRIENDS.add(name.toLowerCase(Locale.ROOT));
+        save();
+        say("Added " + name);
+    }
+
+    static void remove(String name) {
+        FRIENDS.remove(name.toLowerCase(Locale.ROOT));
+        save();
+        say("Removed " + name);
+    }
+
+    static void say(String text) {
+        var player = Minecraft.getInstance().player;
+        if (player != null) player.displayClientMessage(Component.literal("[FriendHost] " + text), false);
+    }
+
+    static void load() {
+        try {
+            if (Files.exists(FILE)) FRIENDS.addAll(Files.readAllLines(FILE));
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+    }
+
+    static void save() {
+        try {
+            Files.write(FILE, List.copyOf(FRIENDS));
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+    }
+
+    static class FriendScreen extends Screen {
+        private EditBox box;
+
+        FriendScreen() { super(Component.literal("Friends")); }
+
+        @Override
+        protected void init() {
+            int x = width / 2 - 100;
+            box = new EditBox(font, x, 40, 200, 20, Component.literal("Username"));
+            box.setMaxLength(16);
+            addRenderableWidget(box);
+            addRenderableWidget(Button.builder(Component.literal("Add"),
+                b -> { add(box.getValue()); rebuildWidgets(); }).bounds(x, 65, 200, 20).build());
+
+            int y = 90;
+            for (String friend : FRIENDS.stream().limit(5).toList()) {
+                addRenderableWidget(Button.builder(Component.literal("Remove " + friend),
+                    b -> { remove(friend); rebuildWidgets(); }).bounds(x, y, 200, 20).build());
+                y += 22;
+            }
+
+            addRenderableWidget(Button.builder(Component.literal(hosting ? "Hosting: ON" : "Hosting: OFF"),
+                b -> { toggleHost(); rebuildWidgets(); }).bounds(x, height - 30, 200, 20).build());
+        }
+
+        @Override
+        public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+            super.render(g, mouseX, mouseY, delta);
+            g.drawCenteredString(font, title, width / 2, 20, 0xFFFFFFFF);
+        }
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "friendhost",
+  "version": "1.0.0",
+  "name": "FriendHost",
+  "environment": "client",
+  "entrypoints": { "client": ["com.example.friendhost.FriendHost"] },
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
