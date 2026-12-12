@@ -4,6 +4,8 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.Screens;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
@@ -11,6 +13,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.HttpUtil;
 import net.minecraft.world.level.GameType;
@@ -36,6 +39,14 @@ public class FriendHost implements ClientModInitializer {
     public void onInitializeClient() {
         load();
 
+        // "Friends" button at the top left of the Multiplayer screen
+        ScreenEvents.AFTER_INIT.register((mc, screen, w, h) -> {
+            if (screen instanceof JoinMultiplayerScreen) {
+                Screens.getButtons(screen).add(Button.builder(Component.literal("Friends"),
+                    b -> mc.setScreen(new FriendScreen(screen))).bounds(5, 5, 70, 20).build());
+            }
+        });
+
         ClientCommandRegistrationCallback.EVENT.register((d, access) -> {
             d.register(literal("host").executes(c -> { toggleHost(); return 1; }));
             d.register(literal("friend")
@@ -52,7 +63,7 @@ public class FriendHost implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             if (openScreen) {
                 openScreen = false;
-                mc.setScreen(new FriendScreen());
+                mc.setScreen(new FriendScreen(null));
             }
         });
 
@@ -123,9 +134,17 @@ public class FriendHost implements ClientModInitializer {
     }
 
     static class FriendScreen extends Screen {
+        private final Screen parent;
         private EditBox box;
+        private int page = 0;
 
-        FriendScreen() { super(Component.literal("Friends")); }
+        FriendScreen(Screen parent) {
+            super(Component.literal("Friends"));
+            this.parent = parent;
+        }
+
+        @Override
+        public void onClose() { minecraft.setScreen(parent); }
 
         @Override
         protected void init() {
@@ -136,15 +155,26 @@ public class FriendHost implements ClientModInitializer {
             addRenderableWidget(Button.builder(Component.literal("Add"),
                 b -> { add(box.getValue()); rebuildWidgets(); }).bounds(x, 65, 200, 20).build());
 
+            int perPage = Math.max(1, (height - 165) / 22);
+            int pages = Math.max(1, (FRIENDS.size() + perPage - 1) / perPage);
+            page = Math.min(page, pages - 1);
             int y = 90;
-            for (String friend : FRIENDS.stream().limit(5).toList()) {
-                addRenderableWidget(Button.builder(Component.literal("Remove " + friend),
+            for (String friend : FRIENDS.stream().skip((long) page * perPage).limit(perPage).toList()) {
+                addRenderableWidget(Button.builder(Component.literal(friend + "  [Remove]"),
                     b -> { remove(friend); rebuildWidgets(); }).bounds(x, y, 200, 20).build());
                 y += 22;
             }
 
-            addRenderableWidget(Button.builder(Component.literal(hosting ? "Hosting: ON" : "Hosting: OFF"),
-                b -> { toggleHost(); rebuildWidgets(); }).bounds(x, height - 30, 200, 20).build());
+            if (pages > 1) {
+                addRenderableWidget(Button.builder(Component.literal("Next page " + (page + 1) + "/" + pages),
+                    b -> { page = (page + 1) % pages; rebuildWidgets(); }).bounds(x, height - 74, 200, 20).build());
+            }
+            if (minecraft.getSingleplayerServer() != null) {
+                addRenderableWidget(Button.builder(Component.literal(hosting ? "Hosting: ON" : "Hosting: OFF"),
+                    b -> { toggleHost(); rebuildWidgets(); }).bounds(x, height - 52, 200, 20).build());
+            }
+            addRenderableWidget(Button.builder(Component.literal("Back"),
+                b -> onClose()).bounds(x, height - 30, 200, 20).build());
         }
 
         @Override
