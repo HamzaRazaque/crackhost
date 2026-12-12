@@ -13,6 +13,9 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.HttpUtil;
@@ -34,6 +37,8 @@ public class FriendHost implements ClientModInitializer {
     static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("friendhost.txt");
     static volatile boolean hosting = false;
     static boolean openScreen = false;
+    static int ticks = 0;
+    static long logStart = 0;
 
     @Override
     public void onInitializeClient() {
@@ -55,12 +60,23 @@ public class FriendHost implements ClientModInitializer {
                     .executes(c -> { add(StringArgumentType.getString(c, "name")); return 1; })))
                 .then(literal("remove").then(argument("name", StringArgumentType.word())
                     .executes(c -> { remove(StringArgumentType.getString(c, "name")); return 1; })))
+                .then(literal("link").then(argument("name", StringArgumentType.word())
+                    .then(argument("address", StringArgumentType.greedyString()).executes(c -> {
+                        Online.HOSTS.put(StringArgumentType.getString(c, "name").toLowerCase(Locale.ROOT),
+                            StringArgumentType.getString(c, "address").trim());
+                        say("Link saved. Open Friends and click Join.");
+                        return 1;
+                    }))))
                 .then(literal("list")
                     .executes(c -> { say("Friends: " + String.join(", ", FRIENDS)); return 1; })));
         });
 
         // Open the screen a tick later, after chat has closed
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            if (hosting) {
+                ticks++;
+                if (ticks % 40 == 0) findLink();
+            }
             if (openScreen) {
                 openScreen = false;
                 mc.setScreen(new FriendScreen(null));
@@ -79,14 +95,23 @@ public class FriendHost implements ClientModInitializer {
         });
 
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT
-            .register((handler, mc) -> hosting = false);
+            .register((handler, mc) -> {
+                hosting = false;
+                Online.stop();
+                // Ignore this world's link next time
+                try {
+                    logStart = Files.size(FabricLoader.getInstance().getGameDir().resolve("logs/latest.log"));
+                } catch (IOException e) {
+                    logStart = 0;
+                }
+            });
     }
 
     static void toggleHost() {
         Minecraft mc = Minecraft.getInstance();
         var server = mc.getSingleplayerServer();
         if (server == null) { say("Open one of your own worlds first."); return; }
-        if (hosting) { hosting = false; say("Hosting OFF. Nobody new can join."); return; }
+        if (hosting) { hosting = false; Online.stop(); say("Hosting OFF. Nobody new can join."); return; }
         if (!server.isPublished()) {
             int port = HttpUtil.getAvailablePort();
             if (!server.publishServer(GameType.SURVIVAL, false, port)) {
@@ -97,6 +122,31 @@ public class FriendHost implements ClientModInitializer {
         }
         hosting = true;
         say("Hosting ON. Only your friends can join.");
+        if (FabricLoader.getInstance().isModLoaded("e4mc_minecraft")) {
+            say("Looking for your e4mc link...");
+            findLink();
+        } else {
+            say("e4mc is not installed, so friends join by IP and port.");
+        }
+    }
+
+    // e4mc writes "Domain assigned: xxx.e4mc.link" to the game log, so read it from there
+    static void findLink() {
+        try {
+            byte[] log = Files.readAllBytes(FabricLoader.getInstance().getGameDir().resolve("logs/latest.log"));
+            int from = logStart <= log.length ? (int) logStart : 0;
+            var text = new String(log, from, log.length - from, java.nio.charset.StandardCharsets.ISO_8859_1);
+            var found = java.util.regex.Pattern.compile("Domain assigned: ([A-Za-z0-9.-]+\\.e4mc\\.link)").matcher(text);
+            String latest = null;
+            while (found.find()) latest = found.group(1);
+            if (latest != null && !latest.equals(Online.link)) {
+                Online.link = latest;
+                Online.publish();
+                
+            }
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
     }
 
     static void add(String name) {
@@ -137,6 +187,7 @@ public class FriendHost implements ClientModInitializer {
         private final Screen parent;
         private EditBox box;
         private int page = 0;
+        private boolean checked = false;
 
         FriendScreen(Screen parent) {
             super(Component.literal("Friends"));
@@ -149,6 +200,10 @@ public class FriendHost implements ClientModInitializer {
         @Override
         protected void init() {
             int x = width / 2 - 100;
+            if (!checked) {
+                checked = true;
+                Online.refresh(() -> { if (minecraft.screen == this) rebuildWidgets(); });
+            }
             box = new EditBox(font, x, 40, 200, 20, Component.literal("Username"));
             box.setMaxLength(16);
             addRenderableWidget(box);
@@ -161,7 +216,14 @@ public class FriendHost implements ClientModInitializer {
             int y = 90;
             for (String friend : FRIENDS.stream().skip((long) page * perPage).limit(perPage).toList()) {
                 addRenderableWidget(Button.builder(Component.literal(friend + "  [Remove]"),
-                    b -> { remove(friend); rebuildWidgets(); }).bounds(x, y, 200, 20).build());
+                    b -> { remove(friend); rebuildWidgets(); }).bounds(x, y, 140, 20).build());
+                String link = Online.HOSTS.get(friend);
+                Button join = Button.builder(Component.literal(link == null ? "No link" : "Join"),
+                    b -> ConnectScreen.startConnecting(this, minecraft, ServerAddress.parseString(link),
+                        new ServerData(friend, link, ServerData.Type.OTHER), false, null))
+                    .bounds(x + 145, y, 55, 20).build();
+                join.active = link != null && minecraft.level == null;
+                addRenderableWidget(join);
                 y += 22;
             }
 
